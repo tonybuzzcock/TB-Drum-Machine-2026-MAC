@@ -822,6 +822,19 @@ static void loadKits (AppCore* c)
     [self renderFor: 0.5];
     [self check: ! e.overload() what: "sidecar: MASTER at nominal, LED out"];
 
+    // TEMPO moves in whole BPM
+    {
+        const NSPoint tk = NSMakePoint (kPanelFrame + 254.0, kPanelFrame + 46.0);
+        bool whole = true;
+        for (int d = 1; d <= 5; ++d)
+        {
+            [self drag: tk to: NSMakePoint (tk.x, tk.y - 7.0 * d)];
+            whole = whole && e.song().tempo == std::floor (e.song().tempo);
+        }
+        [self check: whole && std::strstr ([view readoutText], ".") == 0 what: "TEMPO knob: whole BPM only, no decimals in the readout"];
+        e.lock(); e.song().tempo = 112.0f; e.unlock();
+    }
+
     // naming a pattern
     [self click: [view rectForTab: kPageSteps]];
     [view startNamingPattern];

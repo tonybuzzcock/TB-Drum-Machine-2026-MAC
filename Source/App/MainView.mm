@@ -977,7 +977,7 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
     if (k >= kKFader) s.fader = v;
     else if (k >= kKEqGain) s.eqGain[(k - kKEqGain) % 3] = (std::fabs (v - 0.5f) < 0.008f) ? 0.5f : v;
     else if (k >= kKEqFreq) s.eqFreq[(k - kKEqFreq) % 3] = v;
-    else if (k == kKTempo) s.tempo = (float) (std::floor ((30.0f + 270.0f * v) * 10.0f + 0.5f) / 10.0f);
+    else if (k == kKTempo) s.tempo = (float) std::floor (30.0f + 270.0f * v + 0.5f);      // whole BPM only
     else if (k == kKSwing) s.swing = 0.5f * v;
     else if (k == kKAccent) s.accent = v;
     else if (k == kKMaster) s.master = v;
@@ -1040,7 +1040,7 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
         if (hz >= 1000.0) std::snprintf (t, sizeof (t), "%s FREQ   %.2f kHz", kBandName[b], hz / 1000.0);
         else std::snprintf (t, sizeof (t), "%s FREQ   %.0f Hz", kBandName[b], hz);
     }
-    else if (k == kKTempo) std::snprintf (t, sizeof (t), "TEMPO   %.1f BPM", s.tempo);
+    else if (k == kKTempo) std::snprintf (t, sizeof (t), "TEMPO   %.0f BPM", s.tempo);
     else if (k == kKSwing) std::snprintf (t, sizeof (t), "SWING   %d%%", (int) (50.0f + s.swing * 50.0f + 0.5f));
     else if (k == kKAccent) std::snprintf (t, sizeof (t), "ACCENT   %.1f", s.accent * 10.0f);
     else if (k == kKMaster) std::snprintf (t, sizeof (t), "MASTER (DRIVE INTO M-50)   %+.1f dB", MasterSection::driveDb (s.master));
@@ -1382,10 +1382,10 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
     char t[32];
     if (e.externalSync())
     {
-        if (e.externalTempo() > 1.0f) std::snprintf (t, sizeof (t), "%.1f", e.externalTempo());
+        if (e.externalTempo() > 1.0f) std::snprintf (t, sizeof (t), "%.0f", e.externalTempo());
         else std::snprintf (t, sizeof (t), "MIDI");
     }
-    else std::snprintf (t, sizeof (t), "%.1f", e.song().tempo);
+    else std::snprintf (t, sizeof (t), "%.0f", e.song().tempo);
     [self drawLimeBox: kTempoBox text: t size: 17.0];
     drawSlide2 (kSyncRect, "INT", "MIDI", e.externalSync(), kAmber);
     // KIT drop-down

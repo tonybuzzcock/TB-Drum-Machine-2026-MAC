@@ -119,7 +119,7 @@ bool loadSession (const char* path, Song& out, SessionState& st)
         float a, b, c, d;
         int i, j, k, m, n;
         char buf[64];
-        if (std::sscanf (line, "tempo %f", &a) == 1) s.tempo = clampf (a, 30.0f, 300.0f);
+        if (std::sscanf (line, "tempo %f", &a) == 1) s.tempo = (float) std::floor (clampf (a, 30.0f, 300.0f) + 0.5f);   // whole BPM
         else if (std::sscanf (line, "swing %f", &a) == 1) s.swing = clampf (a, 0.0f, 0.5f);
         else if (std::sscanf (line, "accent %f", &a) == 1) s.accent = clampf (a, 0.0f, 1.0f);
         else if (std::sscanf (line, "master %f", &a) == 1)

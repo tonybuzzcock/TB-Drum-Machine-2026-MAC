@@ -75,7 +75,7 @@ Pad names come from the loaded kit. A kit can be chosen for each pattern.
 - **SONG**: up to 64 steps, each a pattern played 1–16 times. Use **SONG MODE ON** to play it,
   and **PLAY FROM HERE** to start partway through.
 
-Top bar: PLAY/STOP (space bar), REC (R key), TEMPO 30–300 BPM, SWING (50–75%, delays the
+Top bar: PLAY/STOP (space bar), REC (R key), TEMPO 30–300 BPM in whole steps, SWING (50–75%, delays the
 odd 16ths), ACCENT amount, MASTER, SYNC **INT / MIDI**, and the KIT drop-down.
 
 The strip holds the 16 **pattern** keys: lime = the pattern playing, charcoal = has steps,
