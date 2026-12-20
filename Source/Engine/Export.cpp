@@ -61,6 +61,16 @@ bool saveSession (const char* path, const Song& s, const SessionState& st)
     std::fprintf (f, "songname %s\n", s.name);
     std::fprintf (f, "sidecar %.4f %.4f %.4f %.4f %.4f %.4f %d %.4f\n", s.eqFreq[0], s.eqFreq[1], s.eqFreq[2],
                   s.eqGain[0], s.eqGain[1], s.eqGain[2], s.eqBypass ? 1 : 0, s.fader);
+    for (int ch = 0; ch < kInsertChannels; ++ch)
+        for (int k = 0; k < kNumInsertSlots; ++k)
+        {
+            const InsertState& is = s.inserts[ch][k];
+            if (! is.plugin[0]) continue;
+            // insert <channel> <slot> <bypass> <n> <values...> <plugin file name>
+            std::fprintf (f, "insert %d %d %d %d", ch, k, is.bypass ? 1 : 0, is.numParams);
+            for (int q = 0; q < is.numParams && q < kMaxInsertParams; ++q) std::fprintf (f, " %.6f", is.params[q]);
+            std::fprintf (f, " %s\n", is.plugin);
+        }
     std::fprintf (f, "current %d\nsongmode %d\nsync %d\npage %d\n", st.currentPattern, st.songMode ? 1 : 0,
                   st.externalSync ? 1 : 0, st.page);
     for (int c = 0; c < kNumPads; ++c)
@@ -96,7 +106,7 @@ bool loadSession (const char* path, Song& out, SessionState& st)
 {
     FILE* f = std::fopen (path, "r");
     if (! f) return false;
-    char line[512];
+    char line[4096];
     if (! std::fgets (line, sizeof (line), f) || std::strncmp (line, "TB Drum Machine", 15) != 0)
     {
         std::fclose (f);
@@ -169,6 +179,35 @@ bool loadSession (const char* path, Song& out, SessionState& st)
                 int sg = 0;
                 if (std::sscanf (line, "pattern %d %d %d %d", &i, &j, &k, &sg) == 4)
                     s.patterns[curP].sig = clampi (sg, 0, kNumSigs - 1);
+            }
+        }
+        else if (std::strncmp (line, "insert ", 7) == 0)
+        {
+            int ch = -1, k = -1, bp = 0, np = 0, used = 0;
+            if (std::sscanf (line, "insert %d %d %d %d%n", &ch, &k, &bp, &np, &used) >= 4
+                && ch >= 0 && ch < kInsertChannels && k >= 0 && k < kNumInsertSlots && np >= 0 && np <= kMaxInsertParams)
+            {
+                InsertState& is = s.inserts[ch][k];
+                is.clear();
+                is.bypass = bp != 0;
+                const char* q = line + used;
+                bool ok = true;
+                for (int pi = 0; pi < np && ok; ++pi)
+                {
+                    char* endp = 0;
+                    const double v = std::strtod (q, &endp);
+                    if (endp == q) ok = false;
+                    else { is.params[pi] = clampf ((float) v, 0.0f, 1.0f); q = endp; }
+                }
+                while (*q == ' ') ++q;
+                if (ok && *q)
+                {
+                    is.numParams = np;
+                    size_t len = std::strlen (q);
+                    if (len >= sizeof (is.plugin)) len = sizeof (is.plugin) - 1;
+                    std::memcpy (is.plugin, q, len);
+                }
+                else is.clear();
             }
         }
         else if (std::strncmp (line, "songname ", 9) == 0)
@@ -372,12 +411,29 @@ bool exportMidi (const char* path, const Song& s, const ExportRange& r)
 // Renders the range offline into L/R. onlyPad: -1 = the mix, else that pad
 // alone. fixedFrames > 0: exactly that long; otherwise until the tail dies away.
 static long renderRange (const Song& song, const KitBank& kits, const ExportRange& r, int rate, double tailSeconds,
-                         int onlyPad, long fixedFrames, std::vector<float>& L, std::vector<float>& R)
+                         int onlyPad, long fixedFrames, std::vector<float>& L, std::vector<float>& R,
+                         InsertFactory* factory)
 {
     Engine* e = new Engine (&kits);
     e->setSampleRate (rate);
     e->song() = song;
     e->setOnlyPad (onlyPad);
+    // fresh plugin instances for this render: every channel's (and the sidecar's)
+    // for the mix, only that pad's for a single track
+    std::vector<InsertFx*> made;
+    if (factory)
+        for (int ch = 0; ch < kInsertChannels; ++ch)
+        {
+            if (onlyPad >= 0 && ch != onlyPad) continue;
+            for (int k = 0; k < kNumInsertSlots; ++k)
+            {
+                const InsertState& st = song.inserts[ch][k];
+                if (! st.plugin[0]) continue;
+                InsertFx* f = factory->create (st, ch, k, rate);
+                if (f) { e->setInsert (ch, k, f); made.push_back (f); }
+            }
+        }
+    const long lat = e->outputLatency();
     const bool whole = r.wholeSong && song.numEntries > 0;
     e->setSongMode (whole);
     if (! whole) e->selectPattern (clampi (r.pattern, 0, kNumPatterns - 1));
@@ -388,7 +444,7 @@ static long renderRange (const Song& song, const KitBank& kits, const ExportRang
     for (int n = 0; n < exportPatternCount (song, r); ++n)
         steps += clampi (song.patterns[patternAt (song, r, n)].length, 1, kMaxSteps);
     const double secs = steps * 15.0 / clampf (song.tempo, 30.0f, 300.0f);
-    const long maxFrames = fixedFrames > 0 ? fixedFrames : (long) ((secs + tailSeconds) * rate) + 4096;
+    const long maxFrames = (fixedFrames > 0 ? fixedFrames : (long) ((secs + tailSeconds) * rate) + 4096) + lat;
     L.assign ((size_t) maxFrames, 0.0f);
     R.assign ((size_t) maxFrames, 0.0f);
 
@@ -400,23 +456,45 @@ static long renderRange (const Song& song, const KitBank& kits, const ExportRang
         const int n = (int) std::min ((long) block, maxFrames - done);
         e->render (&L[(size_t) done], &R[(size_t) done], n);
         done += n;
-        if (fixedFrames <= 0 && e->sequencerFinished())
+        if (fixedFrames <= 0 && e->sequencerFinished() && done > lat)
         {
             float peak = 0.0f;
             for (int i = 0; i < n; ++i) peak = std::max (peak, std::max (std::fabs (L[(size_t) (done - n + i)]), std::fabs (R[(size_t) (done - n + i)])));
             silentRun = (peak < 1e-5f || e->voicesSilent()) ? silentRun + n : 0;
-            if (e->voicesSilent() || silentRun > rate / 10) break;
+            if (e->voicesSilent() || silentRun > rate / 10)
+            {
+                // the inserts still hold `lat` samples of it: let them out
+                long extra = lat;
+                if (done + extra > (long) L.size()) { L.resize ((size_t) (done + extra), 0.0f); R.resize ((size_t) (done + extra), 0.0f); }
+                while (extra > 0)
+                {
+                    const int m = (int) std::min ((long) block, extra);
+                    e->render (&L[(size_t) done], &R[(size_t) done], m);
+                    done += m;
+                    extra -= m;
+                }
+                break;
+            }
         }
     }
     delete e;
+    for (size_t i = 0; i < made.size(); ++i) factory->destroy (made[i]);
+    // take the inserts' delay off the start, so the export lines up from bar 1
+    if (lat > 0 && done > lat)
+    {
+        L.erase (L.begin(), L.begin() + lat);
+        R.erase (R.begin(), R.begin() + lat);
+        done -= lat;
+    }
+    if (fixedFrames > 0 && done > fixedFrames) done = fixedFrames;
     return done;
 }
 
 bool exportWav (const char* path, const Song& song, const KitBank& kits, const ExportRange& r,
-                int rate, double tailSeconds, long* framesOut)
+                int rate, double tailSeconds, long* framesOut, InsertFactory* inserts)
 {
     std::vector<float> L, R;
-    const long done = renderRange (song, kits, r, rate, tailSeconds, -1, 0, L, R);
+    const long done = renderRange (song, kits, r, rate, tailSeconds, -1, 0, L, R, inserts);
     if (framesOut) *framesOut = done;
     return writeWav24 (path, &L[0], &R[0], done, rate);
 }
@@ -438,11 +516,11 @@ static bool padPlays (const Song& s, const KitBank& kits, const ExportRange& r, 
 }
 
 int exportWavTracks (const char* dir, const Song& song, const KitBank& kits, const ExportRange& r,
-                     int rate, double tailSeconds, const int* order, long* framesOut)
+                     int rate, double tailSeconds, const int* order, long* framesOut, InsertFactory* inserts)
 {
     // the mix sets the length every track gets
     std::vector<float> L, R;
-    const long frames = renderRange (song, kits, r, rate, tailSeconds, -1, 0, L, R);
+    const long frames = renderRange (song, kits, r, rate, tailSeconds, -1, 0, L, R, inserts);
     if (framesOut) *framesOut = frames;
 
     // names from the kit, when the whole range uses one kit
@@ -473,7 +551,11 @@ int exportWavTracks (const char* dir, const Song& song, const KitBank& kits, con
         // carry the pad at its full level), written as one channel
         Song solo = song;
         solo.channels[pad].pan = 0.0f;
-        renderRange (solo, kits, r, rate, tailSeconds, pad, frames, L, R);
+        const long got = renderRange (solo, kits, r, rate, tailSeconds, pad, frames, L, R, inserts);
+        // the channel's inserts may be stereo: the track is their mono sum
+        for (long q = 0; q < got && q < frames; ++q) L[(size_t) q] = 0.5f * (L[(size_t) q] + R[(size_t) q]);
+        for (long q = got; q < frames && q < (long) L.size(); ++q) L[(size_t) q] = 0.0f;
+        if ((long) L.size() < frames) L.resize ((size_t) frames, 0.0f);
         char path[2300];
         std::snprintf (path, sizeof (path), "%s/%02d %s.wav", dir, written + 1, clean.c_str());
         if (! writeWav24 (path, &L[0], 0, frames, rate)) return -1;

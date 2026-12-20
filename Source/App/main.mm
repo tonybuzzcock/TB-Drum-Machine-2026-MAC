@@ -13,14 +13,15 @@
 #include "AppCore.h"
 #include "../Engine/Wav.h"
 #import "MainView.h"
+#include "PluginHost.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdint.h>
 #include <string>
 #include <vector>
-#include <stdint.h>
 #if defined (__SSE__) || defined (__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -355,6 +356,12 @@ static void loadKits (AppCore* c)
     [self addItem: kits title: @"Show Kits Folder" action: @selector (showKitsFolder:) key: @"" mods: 0];
     [self addItem: kits title: @"Reload Kits" action: @selector (reloadKits:) key: @"r" mods: NSCommandKeyMask | NSShiftKeyMask];
     [kitItem setSubmenu: kits];
+
+    NSMenuItem* plugItem = [[[NSMenuItem alloc] init] autorelease];
+    NSMenu* plugs = [[[NSMenu alloc] initWithTitle: @"Plug-ins"] autorelease];
+    [self addItem: plugs title: @"Rescan TB Plug-ins" action: @selector (rescanPlugins:) key: @"" mods: 0];
+    [plugItem setSubmenu: plugs];
+    [bar addItem: plugItem];
     [bar addItem: kitItem];
 
     NSMenuItem* viewItem = [[[NSMenuItem alloc] init] autorelease];
@@ -405,6 +412,7 @@ static void loadKits (AppCore* c)
 
 - (void) saveNow
 {
+    appSyncInsertStates (gCore);       // the plugins' settings go in the session
     tbdm::Song copy;
     gCore->engine.lock();
     copy = gCore->engine.song();
@@ -428,6 +436,8 @@ static void loadKits (AppCore* c)
     [a addButtonWithTitle: @"New Session"];
     [a addButtonWithTitle: @"Cancel"];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
+    [view closeAllEditors];
+    appRemoveAllInserts (gCore);
     gCore->engine.lock();
     makeDemo (gCore->engine.song());
     tbdm::SessionState st;
@@ -451,10 +461,13 @@ static void loadKits (AppCore* c)
         [view showMessage: "THAT ISN'T A TB DRUM MACHINE SESSION"];
         return;
     }
+    [view closeAllEditors];
+    appRemoveAllInserts (gCore);
     gCore->engine.lock();
     gCore->engine.song() = song;
     [self applyState: st];
     gCore->engine.unlock();
+    appRestoreInserts (gCore);
     [view setPage: st.page];
     gCore->dirty = true;
     [view refreshAll];
@@ -500,6 +513,15 @@ static void loadKits (AppCore* c)
     [view showMessage: t];
 }
 
+- (void) rescanPlugins: (id) s
+{
+    (void) s;
+    const int n = gCore->plugins->scan();
+    char t[96];
+    std::snprintf (t, sizeof (t), "FOUND %d TB PLUG-IN%s FOR THE INSERTS", n, n == 1 ? "" : "S");
+    [view showMessage: t];
+}
+
 - (void) reloadKits: (id) s
 {
     (void) s;
@@ -515,6 +537,10 @@ static void loadKits (AppCore* c)
     gCore->supportDir = supportDirectory();
     gCore->sessionPath = gCore->supportDir + "/Session.txt";
     if (! gCore->testMode) [self buildMenus];
+    // the user's TB plugins, for the inserts
+    gCore->plugins = new PluginRegistry();
+    gCore->plugins->scan();
+    appSetHostDirtyFlag (&gCore->dirty);
 
     // the session from last time, or the demo grooves on first run
     tbdm::Song song;
@@ -578,6 +604,7 @@ static void loadKits (AppCore* c)
     [NSApp activateIgnoringOtherApps: YES];
 
     gCore->audioRunning = startAudio (gCore);
+    appRestoreInserts (gCore);         // at the audio device's sample rate
     startMidi (gCore);
     if (! gCore->audioRunning) [view showMessage: "NO AUDIO OUTPUT FOUND"];
     else [self reportKits];
@@ -594,6 +621,8 @@ static void loadKits (AppCore* c)
     if (autosave) { [autosave invalidate]; [autosave release]; autosave = nil; }
     stopAudio();
     [self saveNow];
+    [view closeAllEditors];
+    appRemoveAllInserts (gCore);
     [view shutdown];
 }
 
@@ -765,9 +794,9 @@ static void loadKits (AppCore* c)
     // mixer
     [self click: [view rectForTab: kPageMixer]];
     const float before = e.song().channels[0].level;
-    [self drag: NSMakePoint (kPanelFrame + 24.0 + 48.0, kPanelFrame + 582.0 - 124.0 * before) to: NSMakePoint (kPanelFrame + 24.0 + 48.0, kPanelFrame + 582.0 - 124.0 * before + 40.0)];
+    [self drag: NSMakePoint (kPanelFrame + 24.0 + 48.0, kPanelFrame + 582.0 - 110.0 * before) to: NSMakePoint (kPanelFrame + 24.0 + 48.0, kPanelFrame + 582.0 - 110.0 * before + 40.0)];
     [self check: e.song().channels[0].level < before - 0.2f what: "fader drag lowers the kick level"];
-    [self drag: NSMakePoint (kPanelFrame + 24.0 + 103.0 * 2 + 48.0, kPanelFrame + 238.0) to: NSMakePoint (kPanelFrame + 24.0 + 103.0 * 2 + 48.0, kPanelFrame + 238.0 - 50.0)];
+    [self drag: NSMakePoint (kPanelFrame + 24.0 + 103.0 * 2 + 48.0, kPanelFrame + 270.0) to: NSMakePoint (kPanelFrame + 24.0 + 103.0 * 2 + 48.0, kPanelFrame + 270.0 - 50.0)];
     [self check: e.song().channels[7].tune > 2.0f what: "tune knob drag (3rd strip: hi-hat)"];
     [self shot: "mixer"];
 
@@ -835,6 +864,90 @@ static void loadKits (AppCore* c)
         e.lock(); e.song().tempo = 112.0f; e.unlock();
     }
 
+    // inserts: a real TB plugin (TB Fooger, built by the GitHub job) on channels and the sidecar
+    {
+        const int found = gCore->plugins->scan();
+        [self check: found > 0 || ! std::getenv ("TBDM_EXPECT_PLUGIN") what: "TB plug-ins found for the inserts (TB Fooger built for the test)"];
+        if (found > 0)
+        {
+            const std::string file = gCore->plugins->list()[0].file;
+            std::printf ("  (hosting %s)\n", file.c_str());
+            e.lock(); e.stop(); e.unlock();
+            [self click: [view rectForPatternSlot: 0]];
+            [view setPage: kPageMixer];
+            [self check: [view loadInsert: 0 slot: 0 file: file.c_str()] && gCore->live[0][0] && e.insert (0, 0) == (tbdm::InsertFx*) gCore->live[0][0]
+                   what: "plugin loads on KICK insert 1"];
+            [self check: [view loadInsert: 7 slot: 1 file: file.c_str()] what: "...and on HI-HAT insert 2"];
+            [view toggleBypass: 7 slot: 1];
+            [self check: e.song().inserts[7][1].bypass what: "HI-HAT insert 2 bypassed"];
+            [self check: [view loadInsert: tbdm::kMasterInsert slot: 0 file: file.c_str()] what: "...and on the M-50 sidecar's insert 1"];
+            const int lat = gCore->live[0][0]->latency();
+            [self check: e.outputLatency() == lat + gCore->live[tbdm::kMasterInsert][0]->latency()
+                   what: "plugin delay compensated (channels held back to the slowest, sidecar delay added)"];
+            e.lock(); e.play(); e.unlock();
+            std::vector<float> L (44100), R (44100);
+            e.render (&L[0], &R[0], 44100);
+            e.lock(); e.stop(); e.unlock();
+            double en = 0.0;
+            bool finite = true;
+            for (size_t i = 0; i < L.size(); ++i) { en += L[i] * L[i]; finite = finite && L[i] == L[i] && R[i] == R[i]; }
+            [self check: finite && en > 1e-6 what: "the pattern plays through the plugins"];
+            [self shot: "mixer_inserts"];
+            NSWindow* ed = [view openEditorFor: 0 slot: 0];
+            [self check: ed != nil && [[[ed contentView] subviews] count] > 0 && gCore->live[0][0]->editorOpen() what: "the plugin's own TB panel opens in its window"];
+            if (ed)
+            {
+                NSView* cv = [ed contentView];
+                [cv display];
+                NSBitmapImageRep* rep = [cv bitmapImageRepForCachingDisplayInRect: [cv bounds]];
+                [cv cacheDisplayInRect: [cv bounds] toBitmapImageRep: rep];
+                NSData* png = [rep representationUsingType: NSPNGFileType properties: [NSDictionary dictionary]];
+                [png writeToFile: [NSString stringWithUTF8String: (testDir + "/insert_panel.png").c_str()] atomically: YES];
+            }
+            [view closeEditorFor: 0 slot: 0];
+            [self pump: 0.05];
+            [self check: ! gCore->live[0][0]->editorOpen() what: "closing the window closes the panel"];
+            // a plugin setting survives saving and reopening the session
+            PluginInsert* pi = gCore->live[0][0];
+            const bool hasP = pi->paramCount() > 0;
+            if (hasP) pi->setParamValue (0, 0.123);
+            [self renderFor: 0.05];            // the change reaches the plugin on the audio thread
+            [self check: ! hasP || std::fabs (pi->paramValue (0) - 0.123) < 2e-3 what: "a setting sent to the plugin arrives (CLAP parameter event)"];
+            [self saveNow];
+            tbdm::Song back;
+            tbdm::SessionState bst;
+            const bool ld = loadSession (gCore->sessionPath.c_str(), back, bst);
+            [self check: ld && std::strcmp (back.inserts[0][0].plugin, file.c_str()) == 0 && back.inserts[7][1].bypass
+                         && (! hasP || std::fabs (back.inserts[0][0].params[0] - 0.123f) < 2e-3)
+                   what: "session keeps the plugins, their bypass and their settings"];
+            appRemoveAllInserts (gCore);
+            e.lock(); e.song() = back; e.unlock();
+            appRestoreInserts (gCore);
+            [self renderFor: 0.05];
+            PluginInsert* pi2 = gCore->live[0][0];
+            [self check: pi2 && gCore->live[7][1] && gCore->live[tbdm::kMasterInsert][0]
+                         && (! hasP || std::fabs (pi2->paramValue (0) - 0.123) < 2e-3)
+                   what: "reopening puts every plugin back with its settings"];
+            [view setPage: kPageMixer];
+            [self renderFor: 0.05];
+            [self shot: "sidecar_inserts"];
+            // right-click removes a plugin straight away (real right-click and Control-click)
+            {
+                NSRect r = [view rectForInsert: 7 slot: 1];
+                NSPoint w = [view convertPoint: NSMakePoint (NSMidX (r), NSMidY (r)) toView: nil];
+                NSEvent* rc = [NSEvent mouseEventWithType: NSRightMouseDown location: w modifierFlags: 0 timestamp: 0
+                                             windowNumber: [[view window] windowNumber] context: nil eventNumber: 0 clickCount: 1 pressure: 1.0f];
+                [view rightMouseDown: rc];
+                [self check: ! gCore->live[7][1] && ! e.song().inserts[7][1].plugin[0] && gCore->live[0][0]
+                       what: "right-click on HI-HAT insert 2 removes it (KICK's stays)"];
+                [self clickAt: NSMakePoint (NSMidX ([view rectForInsert: 0 slot: 0]), NSMidY ([view rectForInsert: 0 slot: 0])) flags: NSControlKeyMask];
+                [self check: ! gCore->live[0][0] && ! e.song().inserts[0][0].plugin[0] what: "Control-click on KICK insert 1 removes it"];
+                [self check: gCore->live[tbdm::kMasterInsert][0] != 0 what: "...and the sidecar's plugin is untouched"];
+            }
+            [view setPage: kPageSteps];
+        }
+    }
+
     // naming a pattern
     [self click: [view rectForTab: kPageSteps]];
     [view startNamingPattern];
@@ -890,6 +1003,8 @@ static void loadKits (AppCore* c)
     [self check: [view page] == kPageSteps what: "window at 130 %: a click on STEPS lands"];
 
     std::printf (failures ? "\n%d FAILED\n" : "\nAll panel tests passed\n", failures);
+    [view closeAllEditors];
+    appRemoveAllInserts (gCore);
     [view shutdown];
     std::fflush (stdout);
     std::exit (failures ? 1 : 0);

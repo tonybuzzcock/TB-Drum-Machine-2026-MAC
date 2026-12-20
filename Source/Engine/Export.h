@@ -41,18 +41,31 @@ int exportPatternCount (const Song& song, const ExportRange& r);
 // 127, other hits 100. Returns false if the file can't be written.
 bool exportMidi (const char* path, const Song& song, const ExportRange& r);
 
+// Makes fresh plugin instances for an offline render, set as in an
+// InsertState (the app implements it; without one, exports have no inserts)
+class InsertFactory
+{
+public:
+    virtual ~InsertFactory() {}
+    virtual InsertFx* create (const InsertState& st, int ch, int slot, double sampleRate) = 0;
+    virtual void destroy (InsertFx* fx) = 0;
+};
+
 // Audio: renders offline with the same engine (24-bit stereo WAV), plus the
-// ringing tail of the last hits (up to tailSeconds).
+// ringing tail of the last hits (up to tailSeconds). With a factory, the
+// channel and sidecar inserts are in it, their delay taken off the start.
 bool exportWav (const char* path, const Song& song, const KitBank& kits, const ExportRange& r,
-                int sampleRate, double tailSeconds, long* framesOut = 0);
+                int sampleRate, double tailSeconds, long* framesOut = 0, InsertFactory* inserts = 0);
 
 // Separate tracks: one 24-bit MONO WAV per pad that plays in the range, each
 // the full length of the mix (so they line up from bar 1 in a DAW), with the
 // pad's level, tune and decay (pan is left to the DAW; only the mix is stereo). Written into dir as "01 KICK.wav" etc.,
 // numbered in `order` (pad indices in panel order; 0 = 0..10). Returns the
 // number of tracks written, or -1 if a file can't be written.
+// With a factory, each track has its own channel's inserts (summed to mono).
 int exportWavTracks (const char* dir, const Song& song, const KitBank& kits, const ExportRange& r,
-                     int sampleRate, double tailSeconds, const int* order = 0, long* framesOut = 0);
+                     int sampleRate, double tailSeconds, const int* order = 0, long* framesOut = 0,
+                     InsertFactory* inserts = 0);
 
 } // namespace tbdm
 

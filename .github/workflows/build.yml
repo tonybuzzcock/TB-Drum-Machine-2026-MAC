@@ -52,6 +52,21 @@ jobs:
           xcrun clang++ -std=c++17 -O2 -mmacosx-version-min=11.0 $ENGINE_SRC Tests/engine_test.cpp -o build/engine_test
           build/engine_test
 
+      - name: Build a real TB plugin (TB Fooger, CLAP) to host on the inserts
+        run: |
+          git clone --depth 1 https://github.com/tonybuzzcock/TB-Fooger-2026-MAC.git build/fooger
+          cd build/fooger
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release -j4 --target TBFoogerRingMod_clap || cmake --build build --config Release -j4
+          cd ../..
+          mkdir -p build/testclap
+          CLAP=$(find build/fooger/build -name "TB Fooger Ring Mod.clap" -maxdepth 3 -type d | head -1)
+          echo "found: $CLAP"
+          cp -R "$CLAP" build/testclap/
+          lipo -archs "build/testclap/TB Fooger Ring Mod.clap/Contents/MacOS/TB Fooger Ring Mod"
+          echo "TBDM_CLAP_PATH=$PWD/build/testclap" >> "$GITHUB_ENV"
+          echo "TBDM_EXPECT_PLUGIN=1" >> "$GITHUB_ENV"
+
       - name: Open the app offscreen, drive the panel, render screenshots
         run: |
           uname -m

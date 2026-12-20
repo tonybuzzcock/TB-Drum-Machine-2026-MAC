@@ -10,6 +10,7 @@
 
 #include "AppCore.h"
 #include "TBLogo.h"
+#include "PluginHost.h"
 
 #include <cmath>
 #include <cstdio>
@@ -107,9 +108,12 @@ inline NSRect padFlamRect (int pad, int i)
 // Mixer page
 const CGFloat kMixPitch = 103.0, kMixCx = 48.0;   // eleven channel strips
 inline CGFloat mixX (int ch) { return 24.0 + padPos (ch) * kMixPitch; }
-const CGFloat kMixTuneY = 238.0, kMixDecayY = 326.0, kMixPanY = 414.0, kMixKnobR = 20.0;
-const CGFloat kFaderTop = 458.0, kFaderBot = 582.0;
+const CGFloat kMixTuneY = 270.0, kMixDecayY = 344.0, kMixPanY = 418.0, kMixKnobR = 20.0;
+const CGFloat kFaderTop = 472.0, kFaderBot = 582.0;
 inline NSRect faderRect (int ch) { return NSMakeRect (mixX (ch) + kMixCx - 16.0, kFaderTop - 10.0, 32.0, kFaderBot - kFaderTop + 20.0); }
+// two insert slots per channel, under its name; the sidecar's two sit in its strip
+inline NSRect insertRect (int ch, int slot) { return NSMakeRect (mixX (ch) + 3.0, 183.0 + slot * 20.0, 97.0, 17.0); }
+inline NSRect sideInsertRect (int slot) { return NSMakeRect (14.0, 644.0 + slot * 22.0, 188.0, 19.0); }
 inline NSRect mixMuteRect (int ch) { return NSMakeRect (mixX (ch) + 3.0, 596.0, 43.0, 24.0); }
 inline NSRect mixSoloRect (int ch) { return NSMakeRect (mixX (ch) + 50.0, 596.0, 43.0, 24.0); }
 
@@ -766,6 +770,7 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
     float flashWas;
     float vuWas[2];
     bool olWas;
+    NSWindow* edWin[kInsertChannels][kNumInsertSlots];    // plugin panels that are open
     NSTimer* timer;
 }
 
@@ -795,6 +800,8 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
         flashWas = 0.0f;
         vuWas[0] = vuWas[1] = -60.0f;
         olWas = false;
+        for (int c = 0; c < kInsertChannels; ++c)
+            for (int k = 0; k < kNumInsertSlots; ++k) edWin[c][k] = nil;
         paintOn = false;
         paintRow = -1;
         dragStartY = 0.0;
@@ -812,6 +819,7 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
 - (void) shutdown
 {
     [NSObject cancelPreviousPerformRequestsWithTarget: self];
+    [self closeAllEditors];
     namingPattern = -1;
     [self dropRetired];
     if (nameField)
@@ -1157,8 +1165,8 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
     [strip drawInRect: NSMakeRect (0, kStripTop, kSW, kFaceHeight - kStripTop) angle: 90.0];
     [rgb (30, 29, 27) set];
     NSRectFill (NSMakeRect (0, kStripTop, kSW, 1.5));
-    drawModelName ("M-50", kSCx, 694.0, 26.0);
-    drawText ("MASTER", boldFont (10.0), ink, kSCx, 730.0);
+    drawModelName ("M-50", kSCx, 724.0, 24.0);
+    drawText ("MASTER", boldFont (10.0), ink, kSCx, 754.0);
     [rgba (0, 0, 0, 0.6) set];
     NSFrameRectWithWidth (NSMakeRect (0, 0, kSW, kFaceHeight), 1.0);
     [NSGraphicsContext restoreGraphicsState];
@@ -1231,6 +1239,7 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
         [cp stroke];
     }
     for (int b = 0; b < 3; ++b) drawConcentric (NSMakePoint (kSCx, bandY (b)), kRingR, s.eqFreq[b], kCapR, s.eqGain[b]);
+    for (int k = 0; k < kNumInsertSlots; ++k) [self drawInsert: sideInsertRect (k) channel: kMasterInsert slot: k];
     {
         const CGFloat y = sFaderY (s.fader);
         const NSRect r = NSMakeRect (kSCx - 22.0, y - 9.0, 44.0, 18.0);
@@ -1270,6 +1279,298 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
     }
     if (inRect (sp, NSMakeRect (kSCx - 26.0, kSFaderTop - 14.0, 52.0, kSFaderBot - kSFaderTop + 28.0))) return kKFader;
     return -1;
+}
+
+
+//------------------------------------------------------------------------------
+// Inserts: two TB plugins on every channel, two on the sidecar before its EQ
+
+static const char* shortPluginName (const char* file, char* buf, size_t size)
+{
+    // "TB Fooger Ring Mod.clap" -> "FOOGER RING MOD"
+    std::string s (file);
+    if (s.size() > 5 && s.compare (s.size() - 5, 5, ".clap") == 0) s.erase (s.size() - 5);
+    if (s.size() > 3 && (s[0] == 'T' || s[0] == 't') && (s[1] == 'B' || s[1] == 'b') && s[2] == ' ') s.erase (0, 3);
+    size_t n = 0;
+    for (size_t i = 0; i < s.size() && n + 1 < size; ++i)
+    {
+        char ch = s[i];
+        if (ch >= 'a' && ch <= 'z') ch = (char) (ch - 'a' + 'A');
+        buf[n++] = ch;
+    }
+    buf[n] = 0;
+    return buf;
+}
+
+- (const char*) channelName: (int) ch
+{
+    return ch == kMasterInsert ? "M-50 MASTER" : [self padName: ch];
+}
+
+- (void) drawInsert: (NSRect) r channel: (int) ch slot: (int) slot
+{
+    const tbdm::InsertState& st = core->engine.song().inserts[ch][slot];
+    const bool loaded = core->live[ch][slot] != 0;
+    const bool missing = st.plugin[0] && ! loaded;
+    NSBezierPath* well = [NSBezierPath bezierPathWithRoundedRect: NSInsetRect (r, -1.5, -1.5) xRadius: 3.0 yRadius: 3.0];
+    [rgb (30, 29, 28) set];
+    [well fill];
+    NSBezierPath* face = [NSBezierPath bezierPathWithRoundedRect: r xRadius: 2.5 yRadius: 2.5];
+    char nm[64];
+    if (loaded && ! st.bypass)
+    {
+        NSGradient* g = [[[NSGradient alloc] initWithStartingColor: rgb (232, 212, 170) endingColor: rgb (204, 178, 130)] autorelease];
+        [g drawInBezierPath: face angle: -90.0];
+        shortPluginName (st.plugin, nm, sizeof (nm));
+        drawText (nm, boldFont (fitSize (nm, 9.5, r.size.width - 8.0)), [NSColor blackColor], NSMidX (r), NSMidY (r) + 0.5);
+    }
+    else if (loaded)
+    {
+        NSGradient* g = [[[NSGradient alloc] initWithStartingColor: rgb (150, 146, 138) endingColor: rgb (120, 116, 108)] autorelease];
+        [g drawInBezierPath: face angle: -90.0];
+        shortPluginName (st.plugin, nm, sizeof (nm));
+        char t[80];
+        std::snprintf (t, sizeof (t), "%s", nm);
+        drawText (t, plainFont (fitSize (t, 9.0, r.size.width - 30.0, false)), rgb (60, 58, 54), NSMidX (r) - 10.0, NSMidY (r) + 0.5);
+        drawText ("BYP", boldFont (7.5), rgb (190, 26, 20), NSMaxX (r) - 4.0, NSMidY (r) + 0.5, 1.0);
+    }
+    else
+    {
+        [rgb (58, 56, 53) set];
+        [face fill];
+        if (missing)
+        {
+            shortPluginName (st.plugin, nm, sizeof (nm));
+            char t[80];
+            std::snprintf (t, sizeof (t), "%s ?", nm);
+            drawText (t, boldFont (fitSize (t, 9.0, r.size.width - 8.0)), rgb (255, 80, 60), NSMidX (r), NSMidY (r) + 0.5);
+        }
+        else
+        {
+            char t[16];
+            std::snprintf (t, sizeof (t), "INSERT %d", slot + 1);
+            drawText (t, plainFont (8.5), rgb (150, 146, 138), NSMidX (r), NSMidY (r) + 0.5);
+        }
+    }
+}
+
+- (void) describeInsert: (int) ch slot: (int) slot
+{
+    const tbdm::InsertState& st = core->engine.song().inserts[ch][slot];
+    char nm[64], t[160];
+    if (! st.plugin[0]) std::snprintf (t, sizeof (t), "%s   INSERT %d   EMPTY", [self channelName: ch], slot + 1);
+    else
+    {
+        shortPluginName (st.plugin, nm, sizeof (nm));
+        std::snprintf (t, sizeof (t), "%s   INSERT %d   %s%s%s", [self channelName: ch], slot + 1, nm,
+                       st.bypass ? "   (BYPASSED)" : "", core->live[ch][slot] ? "" : "   NOT INSTALLED");
+    }
+    [self setReadout: t];
+}
+
+// Click: the slot's menu. Double-click: its plugin's panel. Option-click: bypass.
+- (void) insertClick: (int) ch slot: (int) slot event: (NSEvent*) ev at: (NSPoint) viewPt
+{
+    const bool loaded = core->live[ch][slot] != 0;
+    // Control-click (a one-button mouse's right-click) removes the plugin straight away
+    if ([ev modifierFlags] & NSControlKeyMask) { [self removeInsert: ch slot: slot]; return; }
+    if (loaded && [ev clickCount] >= 2) { [self openEditorFor: ch slot: slot]; return; }
+    if (loaded && ([ev modifierFlags] & NSAlternateKeyMask)) { [self toggleBypass: ch slot: slot]; return; }
+    [self describeInsert: ch slot: slot];
+    NSMenu* m = [[[NSMenu alloc] initWithTitle: @"Insert"] autorelease];
+    [m setAutoenablesItems: NO];
+    char t[96];
+    std::snprintf (t, sizeof (t), "%s  —  INSERT %d", [self channelName: ch], slot + 1);
+    NSMenuItem* head = [[[NSMenuItem alloc] initWithTitle: str (t) action: 0 keyEquivalent: @""] autorelease];
+    [head setEnabled: NO];
+    [m addItem: head];
+    const int base = ch * 1000 + slot * 100;
+    if (loaded)
+    {
+        NSMenuItem* op = [[[NSMenuItem alloc] initWithTitle: @"Open Panel…" action: @selector (insertMenu:) keyEquivalent: @""] autorelease];
+        [op setTarget: self]; [op setTag: base + 1]; [m addItem: op];
+        NSMenuItem* bp = [[[NSMenuItem alloc] initWithTitle: @"Bypass" action: @selector (insertMenu:) keyEquivalent: @""] autorelease];
+        [bp setTarget: self]; [bp setTag: base + 2];
+        [bp setState: core->engine.song().inserts[ch][slot].bypass ? NSOnState : NSOffState];
+        [m addItem: bp];
+    }
+    [m addItem: [NSMenuItem separatorItem]];
+    NSMenuItem* none = [[[NSMenuItem alloc] initWithTitle: @"None" action: @selector (insertMenu:) keyEquivalent: @""] autorelease];
+    [none setTarget: self]; [none setTag: base + 3];
+    [none setState: core->engine.song().inserts[ch][slot].plugin[0] ? NSOffState : NSOnState];
+    [m addItem: none];
+    const std::vector<TBPluginInfo>& list = core->plugins->list();
+    for (size_t i = 0; i < list.size() && i < 80; ++i)
+    {
+        NSMenuItem* it = [[[NSMenuItem alloc] initWithTitle: str (list[i].name.c_str()) action: @selector (insertMenu:) keyEquivalent: @""] autorelease];
+        [it setTarget: self];
+        [it setTag: base + 10 + (int) i];
+        [it setState: list[i].file == core->engine.song().inserts[ch][slot].plugin ? NSOnState : NSOffState];
+        [m addItem: it];
+    }
+    if (list.empty())
+    {
+        NSMenuItem* no = [[[NSMenuItem alloc] initWithTitle: @"No TB plug-ins found in Library/Audio/Plug-Ins/CLAP" action: 0 keyEquivalent: @""] autorelease];
+        [no setEnabled: NO];
+        [m addItem: no];
+    }
+    [m addItem: [NSMenuItem separatorItem]];
+    NSMenuItem* rs = [[[NSMenuItem alloc] initWithTitle: @"Rescan TB Plug-ins" action: @selector (insertMenu:) keyEquivalent: @""] autorelease];
+    [rs setTarget: self]; [rs setTag: base + 4]; [m addItem: rs];
+    [m popUpMenuPositioningItem: nil atLocation: viewPt inView: self];
+}
+
+- (void) insertMenu: (NSMenuItem*) item
+{
+    const int tag = (int) [item tag];
+    const int ch = tag / 1000, slot = (tag / 100) % 10, code = tag % 100;
+    if (ch < 0 || ch >= kInsertChannels || slot < 0 || slot >= kNumInsertSlots) return;
+    if (code == 1) [self openEditorFor: ch slot: slot];
+    else if (code == 2) [self toggleBypass: ch slot: slot];
+    else if (code == 3) { [self closeEditorFor: ch slot: slot]; appRemoveInsert (core, ch, slot); [self describeInsert: ch slot: slot]; [self touched]; }
+    else if (code == 4)
+    {
+        const int n = core->plugins->scan();
+        char t[96];
+        std::snprintf (t, sizeof (t), "FOUND %d TB PLUG-IN%s", n, n == 1 ? "" : "S");
+        [self showMessage: t];
+    }
+    else if (code >= 10)
+    {
+        const size_t i = (size_t) (code - 10);
+        if (i < core->plugins->list().size()) [self loadInsert: ch slot: slot file: core->plugins->list()[i].file.c_str()];
+    }
+}
+
+- (void) removeInsert: (int) ch slot: (int) slot
+{
+    if (! core->engine.song().inserts[ch][slot].plugin[0]) { [self describeInsert: ch slot: slot]; return; }
+    [self closeEditorFor: ch slot: slot];
+    appRemoveInsert (core, ch, slot);
+    char t[96];
+    std::snprintf (t, sizeof (t), "%s   INSERT %d   REMOVED", [self channelName: ch], slot + 1);
+    [self setReadout: t];
+    [self touched];
+}
+
+// Right-click on an insert slot removes its plugin
+- (void) rightMouseDown: (NSEvent*) ev
+{
+    if (! core) { [super rightMouseDown: ev]; return; }
+    if (nameField) [self finishNaming: YES];
+    [self syncOrder];
+    const NSPoint p = viewToFace ([self convertPoint: [ev locationInWindow] fromView: nil]);
+    if (p.x + F >= kSideX)
+    {
+        const NSPoint sp = viewToSide (NSMakePoint (p.x + F, p.y + F));
+        for (int k = 0; k < kNumInsertSlots; ++k)
+            if (inRect (sp, sideInsertRect (k))) { [self removeInsert: kMasterInsert slot: k]; return; }
+    }
+    else if (page == kPageMixer)
+    {
+        for (int ch = 0; ch < kNumPads; ++ch)
+            for (int k = 0; k < kNumInsertSlots; ++k)
+                if (inRect (p, insertRect (ch, k))) { [self removeInsert: ch slot: k]; return; }
+    }
+    [super rightMouseDown: ev];
+}
+
+- (BOOL) loadInsert: (int) ch slot: (int) slot file: (const char*) file
+{
+    [self closeEditorFor: ch slot: slot];
+    const bool ok = appLoadInsert (core, ch, slot, file);
+    if (! ok)
+    {
+        [self showMessage: "THAT PLUG-IN WOULDN'T LOAD"];
+        return NO;
+    }
+    [self describeInsert: ch slot: slot];
+    [self touched];
+    return YES;
+}
+
+- (void) toggleBypass: (int) ch slot: (int) slot
+{
+    core->engine.lock();
+    core->engine.song().inserts[ch][slot].bypass = ! core->engine.song().inserts[ch][slot].bypass;
+    core->engine.unlock();
+    [self describeInsert: ch slot: slot];
+    [self touched];
+}
+
+// The plugin's own TB panel, in a window of its own
+- (NSWindow*) openEditorFor: (int) ch slot: (int) slot
+{
+    PluginInsert* v = core->live[ch][slot];
+    if (! v || ! v->hasEditor()) return nil;
+    if (edWin[ch][slot]) { [edWin[ch][slot] makeKeyAndOrderFront: nil]; return edWin[ch][slot]; }
+    int w = 0, h = 0;
+    if (! v->editorSize (w, h)) return nil;
+    NSWindow* win = [[NSWindow alloc] initWithContentRect: NSMakeRect (0, 0, w, h)
+                                                styleMask: NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
+                                                  backing: NSBackingStoreBuffered defer: NO];
+    [win setReleasedWhenClosed: NO];
+    char t[160];
+    std::snprintf (t, sizeof (t), "%s  —  %s insert %d", v->name().c_str(), [self channelName: ch], slot + 1);
+    [win setTitle: str (t)];
+    NSView* content = [[[NSView alloc] initWithFrame: NSMakeRect (0, 0, w, h)] autorelease];
+    [win setContentView: content];
+    [win setDelegate: self];
+    v->window = win;
+    if (! v->openEditor (content))
+    {
+        v->window = 0;
+        [win setDelegate: nil];
+        [win release];
+        return nil;
+    }
+    edWin[ch][slot] = win;
+    if (! core->testMode)
+    {
+        [win center];
+        [win makeKeyAndOrderFront: nil];
+    }
+    return win;
+}
+
+- (void) windowWillClose: (NSNotification*) n
+{
+    NSWindow* w = [n object];
+    for (int c = 0; c < kInsertChannels; ++c)
+        for (int k = 0; k < kNumInsertSlots; ++k)
+            if (edWin[c][k] == w)
+            {
+                PluginInsert* v = core ? core->live[c][k] : 0;
+                if (v) { v->closeEditor(); v->window = 0; }
+                [w setDelegate: nil];
+                edWin[c][k] = nil;
+                [w autorelease];
+                return;
+            }
+}
+
+- (void) closeEditorFor: (int) ch slot: (int) slot
+{
+    NSWindow* w = edWin[ch][slot];
+    if (w) [w close];        // windowWillClose: closes the panel and lets the window go
+}
+
+- (void) closeAllEditors
+{
+    for (int c = 0; c < kInsertChannels; ++c)
+        for (int k = 0; k < kNumInsertSlots; ++k) [self closeEditorFor: c slot: k];
+}
+
+- (NSRect) rectForInsert: (int) ch slot: (int) slot
+{
+    [self syncOrder];
+    if (ch == kMasterInsert)
+    {
+        const NSRect r = sideInsertRect (slot);
+        const NSPoint o = sideToView (r.origin);
+        return NSMakeRect (o.x, o.y, r.size.width, r.size.height);
+    }
+    return faceToView (insertRect (ch, slot));
 }
 
 - (NSImage*) backdropImage
@@ -1640,6 +1941,7 @@ const char* kModeNames[4] = { "STEP", "A / B", "FLAM", "HITS" };
         const char* nm = kd.pads[ch].numChoices ? kd.pads[ch].label : "---";
         drawText (nm, boldFont (fitSize (nm, 12.0, 78.0)), ink, cx - 6.0, 172.0);
         drawLed (NSMakePoint (x + 90.0, 172.0), e.padFlash (ch), kRed);
+        for (int k = 0; k < kNumInsertSlots; ++k) [self drawInsert: insertRect (ch, k) channel: ch slot: k];
         drawText ("TUNE", boldFont (10.0), ink, cx, kMixTuneY - 36.0);
         drawKnob (NSMakePoint (cx, kMixTuneY), kMixKnobR, [self knobValue: kKTune + ch], kCapOrange);
         drawEnds (NSMakePoint (cx, kMixTuneY), kMixKnobR, "-12", 0, "+12");
@@ -2382,6 +2684,7 @@ static std::string cleanName (const char* s)
     std::string path;
     int mode = 0, rate = 44100;
     if (! [self askRange: r path: path type: @"wav" title: @"Export Audio" audio: true mode: mode rate: rate]) return;
+    appSyncInsertStates (core);        // the plugins' settings as they are now
     tbdm::Song copy;
     core->engine.lock();
     copy = core->engine.song();
@@ -2394,7 +2697,7 @@ static std::string cleanName (const char* s)
     long frames = 0;
     bool ok = true;
     int tracks = 0;
-    if (mode == 0 || mode == 2) ok = tbdm::exportWav (path.c_str(), copy, core->kits, r, rate, 4.0, &frames);
+    if (mode == 0 || mode == 2) ok = tbdm::exportWav (path.c_str(), copy, core->kits, r, rate, 4.0, &frames, appInsertFactory (core));
     if (ok && (mode == 1 || mode == 2))
     {
         // "My Song.wav" -> the mono tracks in a folder "My Song" beside it
@@ -2403,7 +2706,7 @@ static std::string cleanName (const char* s)
         [[NSFileManager defaultManager] createDirectoryAtPath: str (dir.c_str()) withIntermediateDirectories: YES attributes: nil error: nil];
         int order[kNumPads];
         for (int i = 0; i < kNumPads; ++i) order[i] = padAt (i);
-        tracks = tbdm::exportWavTracks (dir.c_str(), copy, core->kits, r, rate, 4.0, order, &frames);
+        tracks = tbdm::exportWavTracks (dir.c_str(), copy, core->kits, r, rate, 4.0, order, &frames, appInsertFactory (core));
         ok = tracks >= 0;
     }
     char t[200];
@@ -2451,6 +2754,13 @@ static std::string cleanName (const char* s)
     // the M-50 Master sidecar
     if (p.x + F >= kSideX)
     {
+        const NSPoint sp = viewToSide (NSMakePoint (p.x + F, p.y + F));
+        for (int k = 0; k < kNumInsertSlots; ++k)
+            if (inRect (sp, sideInsertRect (k)))
+            {
+                [self insertClick: kMasterInsert slot: k event: ev at: NSMakePoint (p.x + F, p.y + F)];
+                return;
+            }
         const int sc = [self sideControlAt: viewToSide (NSMakePoint (p.x + F, p.y + F))];
         if (sc == -2)
         {
@@ -2671,6 +2981,13 @@ static std::string cleanName (const char* s)
     }
     else if (page == kPageMixer)
     {
+        for (int ch = 0; ch < kNumPads; ++ch)
+            for (int k = 0; k < kNumInsertSlots; ++k)
+                if (inRect (p, insertRect (ch, k)))
+                {
+                    [self insertClick: ch slot: k event: ev at: NSMakePoint (p.x + F, p.y + F)];
+                    return;
+                }
         for (int ch = 0; ch < kNumPads; ++ch)
             if (inRect (p, mixMuteRect (ch)) || inRect (p, mixSoloRect (ch)))
             {

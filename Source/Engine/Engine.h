@@ -14,6 +14,7 @@
 #define TBDM_ENGINE_H
 
 #include <pthread.h>
+#include <cstring>
 #include "Master.h"
 
 namespace tbdm
@@ -91,6 +92,37 @@ private:
 };
 
 //------------------------------------------------------------------------------
+// Inserts: two plugin slots on every pad's channel (before its level and pan)
+// and two on the M-50 Master sidecar (after the MASTER drive, before the EQ).
+// The engine only knows this interface; the app hosts the actual plugins.
+
+const int kNumInsertSlots = 2;
+const int kMasterInsert = kNumPads;           // insert "channel" of the sidecar
+const int kInsertChannels = kNumPads + 1;
+const int kMaxInsertParams = 128;
+const int kMaxBlock = 2048;                   // render() works in blocks up to this size
+const int kMaxInsertLatency = 4096;           // samples of delay compensation per channel
+
+class InsertFx
+{
+public:
+    virtual ~InsertFx() {}
+    // Stereo, in place, n <= kMaxBlock. Called on the audio thread.
+    virtual void process (float* L, float* R, int n) = 0;
+    virtual int latency() const = 0;          // samples (the plugin's reported delay)
+};
+
+// What is saved for a slot: the plugin (its file name) and its settings
+struct InsertState
+{
+    char plugin[128];       // e.g. "TB 117 Flanger.vst"; empty = no plugin
+    bool bypass;
+    int numParams;
+    float params[kMaxInsertParams];
+    void clear();
+};
+
+//------------------------------------------------------------------------------
 // Patterns and song
 
 struct Step
@@ -150,6 +182,7 @@ struct Song
     float eqGain[3];        // 0..1, 0.5 = flat (+-15 dB)
     bool eqBypass;
     float fader;            // STEREO MASTER, 0..1 = marks 0..10 (0.75 = 0 dB)
+    InsertState inserts[kInsertChannels][kNumInsertSlots];
     void setDefaults();
 };
 
@@ -212,6 +245,13 @@ public:
 
     // Render n samples, adding nothing: overwrites L and R.
     void render (float* L, float* R, int n);
+
+    // Inserts (call with the lock held). The engine doesn't own them.
+    void setInsert (int ch, int slot, InsertFx* fx);
+    InsertFx* insert (int ch, int slot) const;
+    // Delay from pads to output caused by the inserts (compensated channels
+    // plus the sidecar's inserts), in samples
+    int outputLatency() const;
 
     // Playhead (for the panel): master step in the pattern and each track's step
     int playStep() const { return playing ? lastStep : -1; }
@@ -282,6 +322,21 @@ private:
     int logCap, logCount;
 
     void advancePattern();
+    void renderBlock (float* L, float* R, int n);
+
+    // A stereo delay line: bypassed slots keep their delay, and every channel
+    // is held back to the slowest one so pads stay in time
+    struct Delay
+    {
+        float buf[2][kMaxInsertLatency];
+        int pos, len;
+        void reset() { std::memset (buf, 0, sizeof (buf)); pos = 0; }
+        void process (float* l, float* r, int n, int d);
+    };
+    InsertFx* fx[kInsertChannels][kNumInsertSlots];
+    Delay* slotDelay[kInsertChannels][kNumInsertSlots];
+    Delay* compDelay[kNumPads];
+    float padMono[kMaxBlock], padL[kMaxBlock], padR[kMaxBlock];
     void schedule (int pad, int choice, int flam, float gain, int delay);
     void startVoice (int pad, int choice, int flam, float gain);
     double stepsPerSample() const;

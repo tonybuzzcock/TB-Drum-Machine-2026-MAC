@@ -4,6 +4,7 @@
 #include "Wav.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -302,6 +303,14 @@ const SigDef& sigDef (int sig)
     return kSigs[sig];
 }
 
+void InsertState::clear()
+{
+    std::memset (plugin, 0, sizeof (plugin));
+    bypass = false;
+    numParams = 0;
+    for (int i = 0; i < kMaxInsertParams; ++i) params[i] = 0.0f;
+}
+
 void Pattern::clear()
 {
     std::memset (name, 0, sizeof (name));
@@ -352,6 +361,8 @@ void Song::setDefaults()
     for (int b = 0; b < 3; ++b) { eqFreq[b] = 0.5f; eqGain[b] = 0.5f; }
     eqBypass = false;
     fader = 0.75f;
+    for (int c = 0; c < kInsertChannels; ++c)
+        for (int k = 0; k < kNumInsertSlots; ++k) inserts[c][k].clear();
 }
 
 double stepStart (int k, int L, double swing)
@@ -374,6 +385,20 @@ Engine::Engine (const KitBank* k)
 {
     pthread_mutex_init (&mtx, 0);
     data.setDefaults();
+    for (int c = 0; c < kInsertChannels; ++c)
+        for (int k = 0; k < kNumInsertSlots; ++k)
+        {
+            fx[c][k] = 0;
+            slotDelay[c][k] = new Delay();
+            slotDelay[c][k]->reset();
+            slotDelay[c][k]->len = 0;
+        }
+    for (int p = 0; p < kNumPads; ++p)
+    {
+        compDelay[p] = new Delay();
+        compDelay[p]->reset();
+        compDelay[p]->len = 0;
+    }
     std::memset (voices, 0, sizeof (voices));
     for (int p = 0; p < kNumPads; ++p)
     {
@@ -384,7 +409,63 @@ Engine::Engine (const KitBank* k)
     }
 }
 
-Engine::~Engine() { pthread_mutex_destroy (&mtx); }
+Engine::~Engine()
+{
+    for (int c = 0; c < kInsertChannels; ++c)
+        for (int k = 0; k < kNumInsertSlots; ++k) delete slotDelay[c][k];
+    for (int p = 0; p < kNumPads; ++p) delete compDelay[p];
+    pthread_mutex_destroy (&mtx);
+}
+
+void Engine::Delay::process (float* l, float* r, int n, int d)
+{
+    if (d <= 0) return;
+    if (d >= kMaxInsertLatency) d = kMaxInsertLatency - 1;
+    if (d != len) { reset(); len = d; }
+    for (int i = 0; i < n; ++i)
+    {
+        int rd = pos - d;
+        if (rd < 0) rd += kMaxInsertLatency;
+        const float ol = buf[0][rd], orr = buf[1][rd];
+        buf[0][pos] = l[i];
+        buf[1][pos] = r[i];
+        l[i] = ol;
+        r[i] = orr;
+        if (++pos >= kMaxInsertLatency) pos = 0;
+    }
+}
+
+void Engine::setInsert (int ch, int slot, InsertFx* f)
+{
+    if (ch < 0 || ch >= kInsertChannels || slot < 0 || slot >= kNumInsertSlots) return;
+    fx[ch][slot] = f;
+    slotDelay[ch][slot]->reset();
+    if (ch < kNumPads) compDelay[ch]->reset();
+}
+
+InsertFx* Engine::insert (int ch, int slot) const
+{
+    if (ch < 0 || ch >= kInsertChannels || slot < 0 || slot >= kNumInsertSlots) return 0;
+    return fx[ch][slot];
+}
+
+static int chainLatency (InsertFx* const* f)
+{
+    int l = 0;
+    for (int k = 0; k < kNumInsertSlots; ++k)
+        if (f[k]) l += f[k]->latency() > 0 ? f[k]->latency() : 0;
+    return l;
+}
+
+int Engine::outputLatency() const
+{
+    int mx = 0;
+    for (int p = 0; p < kNumPads; ++p) mx = std::max (mx, chainLatency (fx[p]));
+    int m = 0;
+    for (int k = 0; k < kNumInsertSlots; ++k)
+        if (fx[kMasterInsert][k] && ! data.inserts[kMasterInsert][k].bypass) m += std::max (0, fx[kMasterInsert][k]->latency());
+    return std::min (mx, kMaxInsertLatency - 1) + m;
+}
 
 void Engine::setSampleRate (double sr) { fs = (sr > 1000.0 && sr < 1.0e6) ? sr : 44100.0; master.setSampleRate (fs); master.reset(); }
 
@@ -621,6 +702,17 @@ void Engine::advancePattern()
 
 void Engine::render (float* L, float* R, int n)
 {
+    int done = 0;
+    while (done < n)
+    {
+        const int b = (n - done) > kMaxBlock ? kMaxBlock : (n - done);
+        renderBlock (L + done, R + done, b);
+        done += b;
+    }
+}
+
+void Engine::renderBlock (float* L, float* R, int n)
+{
     lock();
     for (int i = 0; i < n; ++i) { L[i] = 0.0f; R[i] = 0.0f; }
 
@@ -697,8 +789,19 @@ void Engine::render (float* L, float* R, int n)
     bool anySolo = false;
     for (int c = 0; c < kNumPads; ++c) anySolo = anySolo || data.channels[c].solo;
     const float fadeStep = (float) (1.0 / (0.003 * fs));
+    // the slowest channel's inserts set how far every channel is held back
+    int maxLat = 0;
+    bool anyFx = false;
+    for (int p = 0; p < kNumPads; ++p)
+    {
+        const int cl = chainLatency (fx[p]);
+        maxLat = std::max (maxLat, cl);
+        anyFx = anyFx || fx[p][0] || fx[p][1];
+    }
+    if (maxLat >= kMaxInsertLatency) maxLat = kMaxInsertLatency - 1;
     for (int pad = 0; pad < kNumPads; ++pad)
     {
+        for (int i = 0; i < n; ++i) padMono[i] = 0.0f;
         const Channel& ch = data.channels[pad];
         const bool audible = onlyPad >= 0 ? pad == onlyPad : (! ch.mute && (anySolo ? ch.solo : true));
         const float pan = ch.pan < -1.0f ? -1.0f : (ch.pan > 1.0f ? 1.0f : ch.pan);
@@ -754,8 +857,7 @@ void Engine::render (float* L, float* R, int n)
                         g *= (float) e;
                     }
                     y *= g;
-                    L[i] += y * gl;
-                    R[i] += y * gr;
+                    padMono[i] += y;
                     v.pos += v.inc;
                     ++v.age;
                     if (v.fading)
@@ -777,10 +879,28 @@ void Engine::render (float* L, float* R, int n)
         }
         numPend[pad] = keep;
         flash[pad] *= (float) std::exp (-n / (0.15 * fs));
+
+        // the channel: its inserts (stereo, before level and pan), held back to
+        // line up with the slowest channel, then level and pan into the mix
+        if (! anyFx)
+        {
+            for (int i = 0; i < n; ++i) { L[i] += padMono[i] * gl; R[i] += padMono[i] * gr; }
+            continue;
+        }
+        for (int i = 0; i < n; ++i) { padL[i] = padMono[i]; padR[i] = padMono[i]; }
+        for (int k = 0; k < kNumInsertSlots; ++k)
+        {
+            InsertFx* f = fx[pad][k];
+            if (! f) continue;
+            if (! data.inserts[pad][k].bypass) f->process (padL, padR, n);
+            else slotDelay[pad][k]->process (padL, padR, n, f->latency());
+        }
+        compDelay[pad]->process (padL, padR, n, maxLat - chainLatency (fx[pad]));
+        for (int i = 0; i < n; ++i) { L[i] += padL[i] * gl; R[i] += padR[i] * gr; }
     }
 
     // The M-50 Master sidecar: EQ, STEREO MASTER fader, VUs (not on single-pad renders)
-    if (onlyPad < 0) master.process (L, R, n, data);
+    if (onlyPad < 0) master.process (L, R, n, data, fx[kMasterInsert]);
 
     // Gentle limiter above -2 dB so loud kits never wrap round
     for (int i = 0; i < n; ++i)

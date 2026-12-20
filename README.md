@@ -104,6 +104,33 @@ sound, on the drum machine's stereo output:
 The exported stereo mix goes through the sidecar. The separate mono tracks stay dry, for mixing in
 the DAW. Settings are saved with the session.
 
+## Inserts: your TB plugins inside the drum machine
+
+Every MIXER channel has two insert slots under its name, and the M-50 sidecar has two
+more in its strip. The signal path is:
+
+pad -> INSERT 1 -> INSERT 2 -> level / pan -> mix -> M-50 MASTER drive -> sidecar
+INSERT 1 -> INSERT 2 -> EQ -> STEREO MASTER
+
+- **Click a slot** for its menu: your TB effects (any `.clap` whose name starts with "TB"
+  in `/Library/Audio/Plug-Ins/CLAP` or `~/Library/Audio/Plug-Ins/CLAP`; TB Synth and
+  other instruments are left out), **None**, **Open Panel...**, **Bypass**, and
+  **Rescan TB Plug-ins** (also in the Plug-ins menu).
+- **Double-click** a loaded slot to open the plugin's own TB panel in a window.
+  **Option-click** toggles bypass. **Right-click** (or Control-click) removes the
+  plugin straight away.
+- Slots show the plugin's name (tan), dimmed with BYP when bypassed, and in red with
+  a "?" when a session names a plugin that isn't installed (its settings are kept).
+- Plugins with latency (oversampling) are compensated: every channel is held back to
+  the slowest chain, so the hits stay in time; a bypassed plugin keeps its delay.
+- **EXPORT AUDIO goes through the inserts**, the stereo mix and every separate track
+  (each track carries its own channel's inserts). Bypass or remove a plugin for a dry
+  export. The plugins' delay is taken off the start of the files.
+- Sessions save each slot's plugin, bypass and settings, and put them back on open.
+- Only the user's TB plugins are supported, as CLAP (the 2026 MAC builds make CLAP,
+  VST3 and AU; the drum machine uses the CLAP). Universal, so they run natively on
+  Apple Silicon.
+
 ## Sync, MIDI in, exports
 
 - **SYNC MIDI** follows MIDI clock plus Start / Stop / Continue from Pro Tools, Reaper or anything

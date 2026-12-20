@@ -8,6 +8,9 @@
 
 #include <string>
 
+class PluginRegistry;
+class PluginInsert;
+
 struct AppCore
 {
     tbdm::KitBank kits;
@@ -20,8 +23,14 @@ struct AppCore
     bool testMode;                // offscreen self-test: no dialogs, no audio
     std::string testExportDir;    // test mode: exports go here without a save panel
     bool audioRunning;
+    PluginRegistry* plugins;                                          // the user's TB plugins found
+    PluginInsert* live[tbdm::kInsertChannels][tbdm::kNumInsertSlots];    // instances on the inserts
 
-    AppCore() : engine (&kits), samplesLoaded (0), dirty (false), testMode (false), audioRunning (false) {}
+    AppCore() : engine (&kits), samplesLoaded (0), dirty (false), testMode (false), audioRunning (false), plugins (0)
+    {
+        for (int c = 0; c < tbdm::kInsertChannels; ++c)
+            for (int k = 0; k < tbdm::kNumInsertSlots; ++k) live[c][k] = 0;
+    }
 };
 
 #endif

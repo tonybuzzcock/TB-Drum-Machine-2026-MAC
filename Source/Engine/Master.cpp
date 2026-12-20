@@ -124,7 +124,7 @@ void MasterSection::design (int band, double f, double db)
     q.a2 = (1.0 - alpha / A) / a0;
 }
 
-void MasterSection::process (float* L, float* R, int n, const Song& s)
+void MasterSection::process (float* L, float* R, int n, const Song& s, InsertFx* const* fx)
 {
     for (int b = 0; b < kNumBands; ++b)
         if (s.eqFreq[b] != lastF[b] || s.eqGain[b] != lastG[b])
@@ -142,19 +142,31 @@ void MasterSection::process (float* L, float* R, int n, const Song& s)
     const double bTarget = s.eqBypass ? 1.0 : 0.0;
     const double bStep = n > 0 ? (bTarget - byp) / n : 0.0;
     float* io[2] = { L, R };
+    // 1: MASTER drives the M-50 preamp (volts), which rounds before the LED
     for (int i = 0; i < n; ++i)
     {
-        gain += gStep;
-        byp += bStep;
         drive += dStep;
         if (olCount > 0) --olCount;
         for (int c = 0; c < 2; ++c)
         {
-            // MASTER drives the M-50 preamp (volts), which rounds before the LED
             double pv = io[c][i] * drive * kVoltsPerUnit;
             if (pv != pv) pv = 0.0;
             if (pv >= kOlThresholdV || pv <= -kOlThresholdV) olCount = olHold;
-            const double x = preClip (pv) / kVoltsPerUnit;
+            io[c][i] = (float) (preClip (pv) / kVoltsPerUnit);
+        }
+    }
+    // 2: the sidecar's inserts (bypassed ones are skipped)
+    if (fx)
+        for (int k = 0; k < kNumInsertSlots; ++k)
+            if (fx[k] && ! s.inserts[kMasterInsert][k].bypass) fx[k]->process (L, R, n);
+    // 3: EQ, STEREO MASTER fader, VUs
+    for (int i = 0; i < n; ++i)
+    {
+        gain += gStep;
+        byp += bStep;
+        for (int c = 0; c < 2; ++c)
+        {
+            const double x = io[c][i];
             double y = x;
             for (int b = 0; b < kNumBands; ++b)
             {

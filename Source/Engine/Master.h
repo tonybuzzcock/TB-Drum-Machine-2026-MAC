@@ -22,8 +22,9 @@ public:
     MasterSection();
     void setSampleRate (double sr);
     void reset();
-    // In place, with the settings in s (eqFreq, eqGain, eqBypass, fader)
-    void process (float* L, float* R, int n, const Song& s);
+    // In place, with the settings in s (eqFreq, eqGain, eqBypass, fader). The
+    // sidecar's inserts run after the MASTER drive and before the EQ.
+    void process (float* L, float* R, int n, const Song& s, class InsertFx* const* fx = 0);
     float vuDb (int ch) const;        // VU reading, dB re 0 VU (-60 when silent)
     bool overload() const { return olCount > 0; }   // OVERLOAD LED
     static double driveDb (double v);             // MASTER 0..1 -> -15..+25 dB

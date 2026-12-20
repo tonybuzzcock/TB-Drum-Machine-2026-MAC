@@ -31,7 +31,8 @@ xcrun clang++ -arch arm64 -arch x86_64 -mmacosx-version-min=$MIN_OS \
     -fno-objc-arc -Werror=unguarded-availability -Werror=unguarded-availability-new \
     -framework Cocoa -framework AudioUnit -framework AudioToolbox -framework CoreAudio -framework CoreMIDI \
     Source/Engine/Engine.cpp Source/Engine/Wav.cpp Source/Engine/Export.cpp Source/Engine/Master.cpp \
-    Source/App/MainView.mm Source/App/main.mm \
+    -I Source/ThirdParty/clap/include \
+    Source/App/MainView.mm Source/App/main.mm Source/App/PluginHost.mm \
     -o "$BUNDLE/Contents/MacOS/$EXE"
 
 BIN="$BUNDLE/Contents/MacOS/$EXE"

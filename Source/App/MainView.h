@@ -16,7 +16,7 @@ const CGFloat kViewHeight = kFaceHeight + 2 * kPanelFrame;
 
 enum { kPagePads = 0, kPageSteps = 1, kPageMixer = 2, kPageSong = 3 };
 
-@interface TBDrumMachineView : NSView <NSTextFieldDelegate>
+@interface TBDrumMachineView : NSView <NSTextFieldDelegate, NSWindowDelegate>
 {
 @public
     AppCore* core;
@@ -44,6 +44,14 @@ enum { kPagePads = 0, kPageSteps = 1, kPageMixer = 2, kPageSong = 3 };
 - (NSRect) readoutRect;
 - (int) rowForPad: (int) pad;
 - (void) setTimeSignature: (int) sig;
+// inserts
+- (BOOL) loadInsert: (int) ch slot: (int) slot file: (const char*) file;
+- (void) toggleBypass: (int) ch slot: (int) slot;
+- (void) removeInsert: (int) ch slot: (int) slot;
+- (NSWindow*) openEditorFor: (int) ch slot: (int) slot;
+- (void) closeEditorFor: (int) ch slot: (int) slot;
+- (void) closeAllEditors;
+- (NSRect) rectForInsert: (int) ch slot: (int) slot;
 - (NSPoint) sidePoint: (int) which;   // 0 EQ BYPASS, 1-3 gain caps LOW/MID/HIGH, 4-6 freq rings, 7 fader cap
 - (NSTextField*) nameField;
 - (const char*) readoutText;

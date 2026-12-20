@@ -565,6 +565,137 @@ int main (int argc, char** argv)
         check (std::fabs (m.vuDb (0)) < 0.2 && std::fabs (m.vuDb (1) + 6.0) < 0.2, msg);
     }
 
+    std::printf ("Inserts\n");
+    {
+        // a stand-in plugin: pure delay of d samples and a gain, optionally killing R
+        struct FakeFx : public InsertFx
+        {
+            int d; float g; bool killR; std::vector<float> bl, br; int pos;
+            FakeFx (int dd, float gg, bool kr = false) : d (dd), g (gg), killR (kr), bl (dd + 1, 0.0f), br (dd + 1, 0.0f), pos (0) {}
+            void process (float* L, float* R, int n)
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    if (d == 0) { L[i] *= g; R[i] = killR ? 0.0f : R[i] * g; continue; }
+                    const float ol = bl[pos], orr = br[pos];
+                    bl[pos] = L[i]; br[pos] = R[i];
+                    L[i] = ol * g; R[i] = killR ? 0.0f : orr * g;
+                    pos = (pos + 1) % d;
+                }
+            }
+            int latency() const { return d; }
+        };
+        KitBank ik;
+        float* imp = new float[2000];
+        for (int i = 0; i < 2000; ++i) imp[i] = 0.0f;
+        imp[0] = 0.5f;
+        float* imp2 = new float[2000];
+        std::memcpy (imp2, imp, sizeof (float) * 2000);
+        ik.setSample (kKit707, 0, 0, 0, imp, 2000, 44100.0);
+        ik.setSample (kKit707, 7, 0, 0, imp2, 2000, 44100.0);
+        Song s;
+        s.setDefaults();
+        setStep (s.patterns[0], 0, 0);
+        setStep (s.patterns[0], 7, 4);
+        s.channels[0].level = 1.0f;
+        s.channels[7].level = 1.0f;
+        const int hatAt = (int) (4 * 44100.0 * 15.0 / 120.0 + 0.5);
+        struct Run
+        {
+            static std::vector<float> go (const KitBank& kb, const Song& sg, InsertFx* kickFx, InsertFx* masterFx, int& lat)
+            {
+                Engine e (&kb);
+                e.setSampleRate (44100.0);
+                e.song() = sg;
+                e.lock();
+                if (kickFx) e.setInsert (0, 0, kickFx);
+                if (masterFx) e.setInsert (kMasterInsert, 0, masterFx);
+                lat = e.outputLatency();
+                e.unlock();
+                e.play();
+                std::vector<float> L (44100), R (44100);
+                e.render (&L[0], &R[0], 44100);
+                return L;
+            }
+        };
+        int lat0 = 0, lat1 = 0, lat2 = 0, lat3 = 0;
+        const std::vector<float> dry = Run::go (ik, s, 0, 0, lat0);
+        FakeFx d100 (100, 0.5f);
+        const std::vector<float> wet = Run::go (ik, s, &d100, 0, lat1);
+        bool aligned = lat1 == 100 && std::fabs (wet[0]) < 1e-9 && std::fabs (wet[100] - 0.5f * dry[0]) < 1e-6
+                       && std::fabs (wet[hatAt + 100] - dry[hatAt]) < 1e-6 && std::fabs (wet[hatAt]) < 1e-9;
+        check (aligned, "kick insert (100-sample delay): kick at half level, hat held back 100 samples to stay in time");
+        s.inserts[0][0].bypass = true;
+        FakeFx d100b (100, 0.5f);
+        const std::vector<float> byp = Run::go (ik, s, &d100b, 0, lat2);
+        check (lat2 == 100 && std::fabs (byp[100] - dry[0]) < 1e-6 && std::fabs (byp[hatAt + 100] - dry[hatAt]) < 1e-6,
+               "bypassed insert: full level, same delay, nothing moves in time");
+        s.inserts[0][0].bypass = false;
+        FakeFx half (0, 0.5f);
+        const std::vector<float> m = Run::go (ik, s, 0, &half, lat3);
+        check (std::fabs (m[0] - 0.5f * dry[0]) < 1e-6 && std::fabs (m[hatAt] - 0.5f * dry[hatAt]) < 1e-6,
+               "sidecar insert (before the EQ) works on the whole mix");
+
+        // exports make their own instances through the factory, the delay taken off
+        struct Factory : public InsertFactory
+        {
+            int made, gone;
+            Factory() : made (0), gone (0) {}
+            InsertFx* create (const InsertState& st, int, int, double)
+            {
+                ++made;
+                return new FakeFx (std::strcmp (st.plugin, "TB Delay.vst") == 0 ? 300 : 0, 1.0f, std::strcmp (st.plugin, "TB Left.vst") == 0);
+            }
+            void destroy (InsertFx* f) { ++gone; delete f; }
+        } fac;
+        Song ex = s;
+        std::strcpy (ex.inserts[0][0].plugin, "TB Delay.vst");
+        std::strcpy (ex.inserts[7][1].plugin, "TB Left.vst");
+        ExportRange er = { false, 0, 1 };
+        long fd = 0, fw = 0;
+        exportWav ("/tmp/tbdm_dry.wav", s, ik, er, 44100, 1.0, &fd);
+        exportWav ("/tmp/tbdm_wet.wav", ex, ik, er, 44100, 1.0, &fw, &fac);
+        float *a = 0, *b = 0;
+        int na = 0, nb = 0;
+        double ra, rb;
+        readWav ("/tmp/tbdm_dry.wav", a, na, ra);
+        readWav ("/tmp/tbdm_wet.wav", b, nb, rb);
+        double diff = 0.0;
+        for (int i = 0; i < na && i < nb; ++i) if (i != hatAt) diff = std::max (diff, (double) std::fabs (a[i] - b[i]));
+        check (fac.made == 2 && fac.gone == 2, "export: one fresh instance per used slot, all closed after");
+        check (na == nb && diff < 1e-5 && std::fabs (b[hatAt] - 0.5 * a[hatAt]) < 1e-4,
+               "export: inserts' delay taken off the start; the R-killing insert on the hat shows only on the hat");
+        const float dryHat = a[hatAt];
+        delete[] a; delete[] b;
+        // separate tracks: the hat track is the mono sum of its insert's output
+        std::system ("rm -rf /tmp/tbdm_tr && mkdir -p /tmp/tbdm_tr");
+        exportWavTracks ("/tmp/tbdm_tr", ex, ik, er, 44100, 1.0, 0, 0, &fac);
+        float* h = 0;
+        int nh = 0;
+        double rh;
+        const bool hatOk = readWav ("/tmp/tbdm_tr/02 HI-HAT.wav", h, nh, rh) && nh == nb && std::fabs (h[hatAt] - 0.5f * dryHat) < 1e-4;
+        check (hatOk, "separate tracks carry their channel's inserts (summed to mono)");
+        delete[] h;
+        std::system ("rm -rf /tmp/tbdm_tr /tmp/tbdm_dry.wav /tmp/tbdm_wet.wav");
+
+        // inserts are saved with the session
+        SessionState sst;
+        ex.inserts[kMasterInsert][1].bypass = true;
+        std::strcpy (ex.inserts[kMasterInsert][1].plugin, "TB Effectron Delay.vst");
+        ex.inserts[kMasterInsert][1].numParams = 3;
+        ex.inserts[kMasterInsert][1].params[0] = 0.25f;
+        ex.inserts[kMasterInsert][1].params[2] = 1.0f;
+        saveSession ("/tmp/tbdm_ins.txt", ex, sst);
+        Song back;
+        SessionState sb;
+        const bool ld = loadSession ("/tmp/tbdm_ins.txt", back, sb);
+        const InsertState& mi = back.inserts[kMasterInsert][1];
+        check (ld && std::strcmp (back.inserts[0][0].plugin, "TB Delay.vst") == 0 && std::strcmp (mi.plugin, "TB Effectron Delay.vst") == 0
+               && mi.bypass && mi.numParams == 3 && std::fabs (mi.params[0] - 0.25f) < 1e-6 && mi.params[2] == 1.0f && ! back.inserts[1][0].plugin[0],
+               "session keeps every insert: plugin (names with spaces), bypass, settings");
+        std::remove ("/tmp/tbdm_ins.txt");
+    }
+
     std::printf ("WAV export\n");
     {
         Song s;
